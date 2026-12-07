@@ -96,8 +96,8 @@ STATE_PATH = f"{API_BASE}/user/bl-switch/state"
 APPLY_PATH = f"{API_BASE}/apply/bl-auth"
 APPLY_BODY = b'{"is_retry":true}'
 NTP_PORT = 123
-CONNECT_TIMEOUT = 3.0   # TCP + TLS
-READ_TIMEOUT = 8.0
+CONNECT_TIMEOUT = 5.0   # TCP + TLS
+READ_TIMEOUT = 15.0
 REPO_URL = "https://github.com/john50305/solicitud-desbloqueo-bootloader"
 REPO_BRANCH = "main"
 RAW_SCRIPT_URL = (
@@ -225,6 +225,7 @@ _ADDR_TS = 0.0
 _ADDR_LOCK = threading.Lock()
 _RTT_CACHE = {"ts": 0.0, "rtt": None}
 _RTT_LOCK = threading.Lock()
+_RTT_INFLIGHT_LOCK = threading.Lock()
 
 
 class _HighPerfBurst:
@@ -675,21 +676,29 @@ class Account:
             return False
 
     def _raw_roundtrip(self, conn, method, raw_req):
-        if conn.sock is None:
-            conn.connect()
-        sent = self.clock.now()
-        p0 = time.perf_counter()
-        conn.sock.sendall(raw_req)
-        r = http.client.HTTPResponse(conn.sock, method=method)
+        wrote = False
         try:
-            r.begin()
-            raw = r.read()
-            status = r.status
-            enc = (r.getheader("Content-Encoding") or "").lower()
-            ra = r.getheader("Retry-After")
-            will_close = r.will_close
-        finally:
-            r.close()
+            if conn.sock is None:
+                conn.connect()
+            sent = self.clock.now()
+            p0 = time.perf_counter()
+            conn.sock.sendall(raw_req)
+            wrote = True
+            r = http.client.HTTPResponse(conn.sock, method=method)
+            try:
+                r.begin()
+                raw = r.read()
+                status = r.status
+                enc = (r.getheader("Content-Encoding") or "").lower()
+                ra = r.getheader("Retry-After")
+                will_close = r.will_close
+            finally:
+                r.close()
+        except Exception as e:
+            e._wrote_req = wrote
+            if wrote and "sent" in locals():
+                e._sent_epoch = sent
+            raise
         rtt = (time.perf_counter() - p0) * 1000
         if will_close:
             conn.close()
@@ -700,26 +709,35 @@ class Account:
                 pass
         return status, raw, ra, sent, rtt
 
-    def call_raw(self, method, path, body=None, raw_req=None, pre_conn=None, pre_reused=False):
+    def _call_raw_detail(self, method, path, body=None, raw_req=None, pre_conn=None, pre_reused=False):
         """Envío de mínima latencia con bytes pre-serializados y conexión pre-asignada opcional.
-        Devuelve (json_dict|None, epoch_envío, rtt_ms|None, nota_o_error|None, http_status|None)."""
+        Devuelve (json_dict|None, epoch_envío, rtt_ms|None, nota_o_error|None, http_status|None, reconnected)."""
         if raw_req is None:
             raw_req = self.build_raw_request(method, path, body)
         sent = self.clock.now()
         status = None
         conn = pre_conn
         reused = pre_reused
+        reconnected = False
         try:
             if conn is None:
                 conn, reused = self.pool.take()
             try:
                 status, raw, ra, sent, rtt = self._raw_roundtrip(conn, method, raw_req)
-            except (ConnectionError, http.client.HTTPException, ssl.SSLError, TimeoutError, OSError):
+            except (ConnectionError, http.client.HTTPException, ssl.SSLError, TimeoutError, OSError) as e:
                 conn.close()
+                wrote = getattr(e, "_wrote_req", False)
+                if getattr(e, "_sent_epoch", None) is not None:
+                    sent = e._sent_epoch
+                # Si ya se envió la petición y expiró READ_TIMEOUT esperando respuesta, NO reenviar
+                # varios segundos tarde ni sobrescribir el timestamp real de envío.
+                if wrote and isinstance(e, (TimeoutError, socket.timeout)):
+                    return None, sent, None, f"TimeoutError tras enviar ({READ_TIMEOUT:.0f}s)", status, False
                 if not reused:
                     raise
-                # la conexión caliente se cayó mientras esperaba: una sola reconexión (con TLS session)
+                # La conexión caliente se cayó: una sola reconexión (con sesión TLS cacheada)
                 file_log(f"{self.tag} conexión caliente caída; se reintenta con una nueva")
+                reconnected = True
                 conn = self.pool.new()
                 status, raw, ra, sent, rtt = self._raw_roundtrip(conn, method, raw_req)
             self.pool.give(conn)
@@ -736,14 +754,23 @@ class Account:
                 data = json.loads(raw.decode("utf-8"))
             except ValueError:  # no es JSON (HTML de bloqueo, cuerpo vacío...)
                 snippet = raw[:80].decode("utf-8", "replace").replace("\n", " ")
-                return None, sent, rtt, f"{note}, respuesta sin JSON: {snippet!r}", status
+                return None, sent, rtt, f"{note}, respuesta sin JSON: {snippet!r}", status, reconnected
             if not isinstance(data, dict):
-                return None, sent, rtt, f"{note}, JSON inesperado: {str(data)[:80]!r}", status
-            return data, sent, rtt, (note if status >= 400 else None), status
+                return None, sent, rtt, f"{note}, JSON inesperado: {str(data)[:80]!r}", status, reconnected
+            return data, sent, rtt, (note if status >= 400 else None), status, reconnected
         except Exception as e:  # red, timeout, TLS...
             if conn is not None:
                 conn.close()
-            return None, sent, None, f"{type(e).__name__}: {e}", status
+            if getattr(e, "_sent_epoch", None) is not None:
+                sent = e._sent_epoch
+            return None, sent, None, f"{type(e).__name__}: {e}", status, reconnected
+
+    def call_raw(self, method, path, body=None, raw_req=None, pre_conn=None, pre_reused=False):
+        """Envío de mínima latencia; devuelve (json_dict|None, sent, rtt, err, status)."""
+        return self._call_raw_detail(
+            method, path, body=body, raw_req=raw_req,
+            pre_conn=pre_conn, pre_reused=pre_reused,
+        )[:5]
 
     def call(self, method, path, body=None):
         """Devuelve (json_dict|None, epoch_envío, rtt_ms|None, nota_o_error|None, http_status|None).
@@ -766,16 +793,7 @@ class Account:
             return "approved", dl
         return "unknown", dl
 
-    def measure_rtt(self, n=5, use_cache=False):
-        """RTT aproximado = tiempo de conexión TCP al servidor. NO consulta la API."""
-        try:
-            resolve_api(benchmark=True)  # DNS + ordena por IP más rápida sin contaminar muestras
-        except OSError:
-            return None
-        if use_cache:
-            with _RTT_LOCK:
-                if _RTT_CACHE["rtt"] is not None and time.monotonic() - _RTT_CACHE["ts"] < 10.0:
-                    return _RTT_CACHE["rtt"]
+    def _sample_rtt(self, n):
         samples = []
         for _ in range(n):
             t0 = time.perf_counter()
@@ -786,7 +804,26 @@ class Account:
             except OSError:
                 pass
             time.sleep(0.15)
-        med = statistics.median(samples) if samples else None
+        return statistics.median(samples) if samples else None
+
+    def measure_rtt(self, n=5, use_cache=False, cache_ttl=10.0):
+        """RTT aproximado = tiempo de conexión TCP al servidor. NO consulta la API."""
+        try:
+            resolve_api(benchmark=True)  # DNS + ordena por IP más rápida sin contaminar muestras
+        except OSError:
+            return None
+        if use_cache:
+            with _RTT_INFLIGHT_LOCK:
+                with _RTT_LOCK:
+                    if _RTT_CACHE["rtt"] is not None and time.monotonic() - _RTT_CACHE["ts"] < cache_ttl:
+                        return _RTT_CACHE["rtt"]
+                med = self._sample_rtt(n)
+                if med is not None:
+                    with _RTT_LOCK:
+                        _RTT_CACHE["ts"] = time.monotonic()
+                        _RTT_CACHE["rtt"] = med
+                return med
+        med = self._sample_rtt(n)
         if med is not None:
             with _RTT_LOCK:
                 _RTT_CACHE["ts"] = time.monotonic()
@@ -899,10 +936,11 @@ def calibrate(acc, manual_shift, args):
     out(G + f"{acc.tag} RTT {rtt_txt} | desfase {acc.shift_ms:.0f} ms [{src}]")
 
 
-def _process_shot_result(acc, k, planned, data, sent, rtt, err, status, dry):
+def _process_shot_result(acc, k, planned, data, sent, rtt, err, status, dry, reconnected=False):
     late = (sent - planned) * 1000
     if late > 100:
-        out(Y + f"{acc.tag} intento {k + 1} salió {late:.0f} ms tarde (equipo ocupado)")
+        why = "reconexión tras socket caído" if reconnected else "equipo ocupado"
+        out(Y + f"{acc.tag} intento {k + 1} salió {late:.0f} ms tarde ({why})")
     if data is None:
         out(R + f"{acc.tag} intento {k + 1}: enviado {fmt(sent)} (UTC+8), sin respuesta útil: {err}")
         file_log(f"{acc.tag} intento {k + 1} enviado {fmt(sent)} (planeado {fmt(planned)}) "
@@ -942,11 +980,11 @@ def _shooter_worker(acc, k, planned, method, path, body, req_bytes, pre_conn, pr
                     f"{wait_left:.1f} s más")
             file_log(f"{acc.tag} intento {k + 1} omitido por 429 (faltan {wait_left:.1f} s)")
             return
-        data, sent, rtt, err, status = acc.call_raw(
+        data, sent, rtt, err, status, reconnected = acc._call_raw_detail(
             method, path, body=body, raw_req=req_bytes,
             pre_conn=pre_conn, pre_reused=pre_reused,
         )
-        _process_shot_result(acc, k, planned, data, sent, rtt, err, status, dry)
+        _process_shot_result(acc, k, planned, data, sent, rtt, err, status, dry, reconnected)
     except Exception as e:
         if pre_conn is not None:
             pre_conn.close()
@@ -955,9 +993,9 @@ def _shooter_worker(acc, k, planned, method, path, body, req_bytes, pre_conn, pr
 
 
 def _warm_many(acc, n, quiet=False):
-    """Abre n conexiones calientes en paralelo y avisa cuántas quedaron listas."""
+    """Abre n conexiones calientes en lotes suaves (máx. 4 simultáneos) para no saturar TLS."""
     try:
-        with ThreadPoolExecutor(max_workers=n) as ex:
+        with ThreadPoolExecutor(max_workers=min(4, max(1, n))) as ex:
             ok = sum(1 for r in ex.map(lambda _: acc.warm(), range(n)) if r)
         if not quiet:
             out((G if ok == n else Y) + f"{acc.tag} conexiones calientes listas: {ok}/{n}")
@@ -1022,21 +1060,18 @@ def _run_account(acc, target, args):
             return
 
     # Ajuste final de ping justo antes de calentar conexiones (si está en modo automático)
-    pre_warm_ping_lead = max(args.warmup + 3.0, 10.0)
+    pre_warm_ping_lead = max(args.warmup + 3.0, 11.0)
     if acc.auto_shift and target - clock.now() > pre_warm_ping_lead + 1.5:
         sleep_until(clock, target - pre_warm_ping_lead, stop=acc.done)
         if acc.done.is_set():
             return
-        with _RTT_LOCK:
-            rtt_age = time.monotonic() - _RTT_CACHE["ts"] if _RTT_CACHE["rtt"] is not None else 999.0
-        if rtt_age >= 15.0:
-            rtt = acc.measure_rtt(5, use_cache=True)
-            if rtt:
-                new = rtt / 2 + args.margin_ms
-                if abs(new - acc.shift_ms) >= 1.0:
-                    out(G + f"{acc.tag} ping final RTT {rtt:.0f} ms | desfase {acc.shift_ms:.0f} -> {new:.0f} ms")
-                    file_log(f"{acc.tag} ping final: rtt {rtt:.0f} ms, desfase {acc.shift_ms:.0f} -> {new:.0f} ms")
-                acc.shift_ms = new
+        rtt = acc.measure_rtt(5, use_cache=True, cache_ttl=15.0)
+        if rtt:
+            new = rtt / 2 + args.margin_ms
+            if abs(new - acc.shift_ms) >= 1.0:
+                out(G + f"{acc.tag} ping final RTT {rtt:.0f} ms | desfase {acc.shift_ms:.0f} -> {new:.0f} ms")
+                file_log(f"{acc.tag} ping final: rtt {rtt:.0f} ms, desfase {acc.shift_ms:.0f} -> {new:.0f} ms")
+            acc.shift_ms = new
 
     # Piso: si el adelanto es mayor que el tiempo restante, se dispara ya (nunca en el pasado)
     fire_at = max(target - acc.shift_ms / 1000.0, clock.now())
@@ -1094,7 +1129,7 @@ def _run_account(acc, target, args):
             t.start()
             threads.append(t)
         for t in threads:
-            t.join(timeout=25)
+            t.join(timeout=35)
 
     # Un POST con timeout pudo aplicarse igual: si no hubo resultado claro, se verifica UNA vez
     if not args.prueba and getattr(acc, "verifier", True) and not acc.done.is_set():
@@ -1685,11 +1720,11 @@ def parse_args():
                    help="ignorar timeshift.txt y usar el desfase medido (RTT/2)")
     p.add_argument("--margin-ms", type=float, default=0.0,
                    help="ms extra sumados al desfase automático")
-    p.add_argument("--attempts", type=int, default=None, help="máx. intentos por cuenta")
+    p.add_argument("--attempts", type=int, default=None, help="máx. intentos por cuenta (por defecto: 8)")
     p.add_argument("--interval-ms", dest="interval", type=float, default=None,
-                   help="separación entre intentos (ms)")
-    p.add_argument("--warmup", type=float, default=6.0,
-                   help="segundos antes del disparo para abrir conexiones calientes")
+                   help="separación entre intentos en ms (por defecto: 100)")
+    p.add_argument("--warmup", type=float, default=8.0,
+                   help="segundos antes del disparo para abrir conexiones calientes (por defecto: 8)")
     p.add_argument("--warm-conns", type=int, default=None,
                    help="conexiones calientes que se abren antes del disparo "
                         "(por defecto: una por intento, máx. 10)")
@@ -1795,7 +1830,7 @@ def main():
         if args.attempts is None:
             args.attempts = 8
         if args.interval is None:
-            args.interval = 200.0
+            args.interval = 100.0
 
     clock = TrueClock(args.allow_local_clock)
 
