@@ -33,13 +33,16 @@ import os
 import re
 import secrets
 import select
+import shutil
 import socket
 import ssl
 import statistics
 import struct
+import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -95,6 +98,13 @@ APPLY_BODY = b'{"is_retry":true}'
 NTP_PORT = 123
 CONNECT_TIMEOUT = 3.0   # TCP + TLS
 READ_TIMEOUT = 8.0
+REPO_URL = "https://github.com/john50305/solicitud-desbloqueo-bootloader"
+REPO_BRANCH = "main"
+RAW_SCRIPT_URL = (
+    f"https://raw.githubusercontent.com/john50305/solicitud-desbloqueo-bootloader/"
+    f"{REPO_BRANCH}/SCRIPT_PERMISO_DESBLOQUEO_v4.py"
+)
+UPDATE_TIMEOUT = 5.0
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN_FILE = os.path.join(BASE_DIR, "token.txt")
@@ -1156,15 +1166,29 @@ def mask(tok):
     return "***" if len(tok) <= 24 else f"{tok[:4]}...{tok[-4:]}"
 
 
-def _write_atomic(path, text):
-    """Escribe a un temporal y lo renombra: nunca deja el archivo a medias (y con permisos 600)."""
+def _write_atomic_bytes(path, data, mode=0o600):
+    """Escribe bytes a un temporal y lo renombra: nunca deja el archivo a medias."""
     tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.name != "nt":
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _write_atomic(path, text):
+    """Escribe texto UTF-8 a un temporal y lo renombra (con permisos 600)."""
+    _write_atomic_bytes(path, text.encode("utf-8"), mode=0o600)
 
 
 def backup_token(tok, why):
@@ -1572,6 +1596,88 @@ def interactive_menu(tokens, shifts):
             out(R + "Opción no válida. Escribe uno de los números del menú.")
 
 
+def _reexec_self():
+    """Reinicia el proceso actual con la versión recién actualizada sin bucle."""
+    env = os.environ.copy()
+    env["_UNLOCK_UPDATED"] = "1"
+    cmd = [sys.executable, os.path.abspath(__file__), *sys.argv[1:]]
+    if os.name == "nt":
+        sys.exit(subprocess.call(cmd, env=env))
+    os.execve(sys.executable, cmd, env)
+
+
+def auto_update(skip=False):
+    """Comprueba y aplica actualizaciones desde GitHub al arrancar (sin tocar token.txt ni
+    timeshift.txt). Se omite si falta menos de 90 s para medianoche o hay cambios locales."""
+    if skip or os.environ.get("_UNLOCK_UPDATED") == "1":
+        return
+    if next_beijing_midnight(LocalClock()) - time.time() <= 90:
+        out(Y + "Cerca de la medianoche de Pekín; se omite auto-actualización para no retrasar el disparo.")
+        return
+
+    script_path = os.path.abspath(__file__)
+    git_dir = os.path.join(BASE_DIR, ".git")
+    git_bin = shutil.which("git")
+    try:
+        if os.path.isdir(git_dir) and git_bin:
+            git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+
+            def _git(*gargs):
+                return subprocess.run(
+                    [git_bin, "-C", BASE_DIR, *gargs],
+                    capture_output=True, text=True, timeout=UPDATE_TIMEOUT, env=git_env,
+                )
+
+            origin = _git("remote", "get-url", "origin")
+            src = ("origin" if origin.returncode == 0
+                   and "john50305/solicitud-desbloqueo-bootloader" in origin.stdout
+                   else REPO_URL + ".git")
+            fetch = _git("fetch", "--quiet", src, REPO_BRANCH)
+            if fetch.returncode != 0:
+                file_log(f"Auto-update git fetch falló: {fetch.stderr.strip()}")
+                return
+            ahead = _git("rev-list", "--count", "HEAD..FETCH_HEAD")
+            if ahead.returncode != 0 or not ahead.stdout.strip().isdigit() or int(ahead.stdout.strip()) == 0:
+                return
+            dirty = _git("status", "--porcelain", "--untracked-files=no")
+            if dirty.returncode == 0 and dirty.stdout.strip():
+                out(Y + "Hay actualización en GitHub, pero tienes cambios locales sin guardar; se usa tu copia actual.")
+                return
+            merge = _git("merge", "--ff-only", "FETCH_HEAD")
+            if merge.returncode == 0:
+                out(G + "✔ Script actualizado desde GitHub. Reiniciando con la nueva versión...")
+                file_log("Auto-actualización por git completada; reiniciando.")
+                _reexec_self()
+            else:
+                out(Y + "No se pudo aplicar actualización automática (ramas divergentes); se usa tu copia actual.")
+            return
+
+        req = urllib.request.Request(
+            RAW_SCRIPT_URL,
+            headers={"User-Agent": "solicitud-desbloqueo-bootloader/updater", "Cache-Control": "no-cache"},
+        )
+        with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT, context=ssl_context()) as resp:
+            remote_bytes = resp.read(2_000_001)
+        if not remote_bytes or len(remote_bytes) > 2_000_000:
+            return
+        with open(script_path, "rb") as f:
+            local_bytes = f.read()
+        if hashlib.sha256(remote_bytes).digest() == hashlib.sha256(local_bytes).digest():
+            return
+        if b"def main():" not in remote_bytes or b"APPLY_PATH" not in remote_bytes:
+            file_log("Auto-update cancelado: el archivo remoto no parece válido.")
+            return
+        compile(remote_bytes.decode("utf-8"), script_path, "exec")
+        mode = (os.stat(script_path).st_mode & 0o777) if os.name != "nt" else 0o644
+        _write_atomic_bytes(script_path, remote_bytes, mode=mode)
+        out(G + "✔ Script actualizado desde GitHub. Reiniciando con la nueva versión...")
+        file_log("Auto-actualización directa completada; reiniciando.")
+        _reexec_self()
+    except Exception as e:
+        file_log(f"Auto-update omitido: {e!r}")
+        out(Y + "No se pudo comprobar actualizaciones (sin conexión o timeout); se usa la versión local.")
+
+
 def parse_args():
     p = argparse.ArgumentParser(description=VERSION)
     p.add_argument("--tokens", help="líneas de token.txt: 'all', '1,2' o '2-4'")
@@ -1603,6 +1709,8 @@ def parse_args():
     p.add_argument("--yes", action="store_true", help="no pedir confirmaciones")
     p.add_argument("--allow-local-clock", action="store_true",
                    help="continuar con el reloj local si falla NTP")
+    p.add_argument("--no-update", action="store_true",
+                   help="omitir la actualización automática desde GitHub")
     a = p.parse_args()
     if a.attempts is not None and not 1 <= a.attempts <= 50:
         p.error("--attempts debe estar entre 1 y 50")
@@ -1649,6 +1757,7 @@ def main():
     if sys.stdout.isatty():
         os.system("cls" if os.name == "nt" else "clear")
     out(Style.BRIGHT + Y + f"{VERSION}  (build {BUILD})")
+    auto_update(skip=args.no_update)
 
     tokens, shifts = load_accounts()
     if args.diagnostico:
