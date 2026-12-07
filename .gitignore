@@ -1,0 +1,7 @@
+token.txt
+timeshift.txt
+tokens_eliminados.txt
+unlock_log.txt*
+venv/
+__pycache__/
+*.tmp
