@@ -21,6 +21,7 @@ Archivos esperados junto al script:
   timeshift.txt  -> (opcional) desfase en ms por línea, mismo orden que token.txt
 """
 import argparse
+import gc
 import gzip
 import hashlib
 import http.client
@@ -31,6 +32,7 @@ import math
 import os
 import re
 import secrets
+import select
 import socket
 import ssl
 import statistics
@@ -173,12 +175,17 @@ def sntp_query(addr, timeout=2.0):
     pkt = bytearray(48)
     pkt[0] = 0x1B  # LI=0, VN=3, modo 3 (cliente)
     pkt[40:48] = nonce
+    deadline = time.perf_counter() + timeout
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.settimeout(timeout)
             p1, t1 = time.perf_counter(), time.time()
+            s.settimeout(timeout)
             s.sendto(bytes(pkt), addr)
             while True:
+                rem = deadline - time.perf_counter()
+                if rem <= 0:
+                    return None
+                s.settimeout(rem)
                 data, _ = s.recvfrom(512)
                 p4, t4 = time.perf_counter(), time.time()
                 if len(data) >= 48 and data[24:32] == nonce:
@@ -202,27 +209,104 @@ def sntp_query(addr, timeout=2.0):
 
 
 _SSL_CTX = None
+_SSL_CTX_LOCK = threading.Lock()
 _ADDR_CACHE = []
+_ADDR_TS = 0.0
 _ADDR_LOCK = threading.Lock()
+_RTT_CACHE = {"ts": 0.0, "rtt": None}
+_RTT_LOCK = threading.Lock()
+
+
+class _HighPerfBurst:
+    """Desactiva GC de Python y activa resolución de timer 1 ms en Windows durante el disparo."""
+    _lock = threading.Lock()
+    _refs = 0
+    _gc_was_enabled = False
+    _winmm = None
+
+    def __enter__(self):
+        with self._lock:
+            if self._refs == 0:
+                type(self)._gc_was_enabled = gc.isenabled()
+                if self._gc_was_enabled:
+                    gc.disable()
+                if os.name == "nt":
+                    try:
+                        import ctypes
+                        winmm = ctypes.windll.winmm
+                        winmm.timeBeginPeriod(1)
+                        type(self)._winmm = winmm
+                    except Exception:
+                        type(self)._winmm = None
+            type(self)._refs += 1
+        return self
+
+    def __exit__(self, *_):
+        with self._lock:
+            type(self)._refs -= 1
+            if self._refs == 0:
+                if self._winmm is not None:
+                    try:
+                        self._winmm.timeEndPeriod(1)
+                    except Exception:
+                        pass
+                    type(self)._winmm = None
+                if self._gc_was_enabled:
+                    gc.enable()
 
 
 def ssl_context():
     global _SSL_CTX
     if _SSL_CTX is None:
-        ctx = ssl.create_default_context()
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        _SSL_CTX = ctx
+        with _SSL_CTX_LOCK:
+            if _SSL_CTX is None:
+                ctx = ssl.create_default_context()
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                _SSL_CTX = ctx
     return _SSL_CTX
 
 
-def resolve_api(force=False):
+def _probe_tcp(item):
+    fam, addr = item
+    t0 = time.perf_counter()
+    s = socket.socket(fam, socket.SOCK_STREAM)
+    try:
+        s.settimeout(2.5)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.connect(addr)
+        return (0 if fam == socket.AF_INET else 1, time.perf_counter() - t0, item)
+    except OSError:
+        return (2, 999.0, item)
+    finally:
+        s.close()
+
+
+def resolve_api(force=False, benchmark=False):
     """Direcciones (familia, sockaddr) del servidor, IPv4 primero. Se cachean: así el DNS no
-    ocurre en pleno disparo y todas las conexiones van a la misma IP."""
+    ocurre en pleno disparo y todas las conexiones van a la IP más rápida."""
+    global _ADDR_TS
     with _ADDR_LOCK:
+        now = time.monotonic()
+        if force and _ADDR_CACHE and now - _ADDR_TS < 10.0:
+            return list(_ADDR_CACHE)
         if force or not _ADDR_CACHE:
             infos = socket.getaddrinfo(API_HOST, API_PORT, type=socket.SOCK_STREAM)
             infos.sort(key=lambda i: 0 if i[0] == socket.AF_INET else 1)
-            _ADDR_CACHE[:] = [(i[0], i[4]) for i in infos]
+            # eliminar duplicados manteniendo orden
+            seen = set()
+            candidates = []
+            for i in infos:
+                item = (i[0], i[4])
+                if item not in seen:
+                    seen.add(item)
+                    candidates.append(item)
+            if benchmark and len(candidates) > 1:
+                with ThreadPoolExecutor(max_workers=min(6, len(candidates))) as ex:
+                    ranked = list(ex.map(_probe_tcp, candidates))
+                ranked.sort(key=lambda r: (r[0], r[1]))
+                candidates = [r[2] for r in ranked]
+            _ADDR_CACHE[:] = candidates
+            _ADDR_TS = now
         return list(_ADDR_CACHE)
 
 
@@ -242,44 +326,148 @@ def open_socket(timeout):
     raise last or OSError("sin direcciones para " + API_HOST)
 
 
+def _is_sock_alive(sock):
+    """Comprueba sin bloquear si un SSLSocket keep-alive sigue abierto.
+    Maneja mensajes post-handshake de TLS 1.3 (NewSessionTicket) como SSLWantReadError."""
+    if sock is None:
+        return False
+    try:
+        r, _, x = select.select([sock], [], [sock], 0)
+    except (OSError, ValueError):
+        return False
+    if x:
+        return False
+    if not r:
+        return True
+    old_to = sock.gettimeout()
+    try:
+        sock.settimeout(0.0)
+        data = sock.recv(1)
+        return False if not data else False  # EOF o datos inesperados en socket inactivo
+    except ssl.SSLWantReadError:
+        return True  # ej. NewSessionTicket de TLS 1.3 consumido limpiamente
+    except (OSError, ssl.SSLError):
+        return False
+    finally:
+        try:
+            sock.settimeout(old_to)
+        except OSError:
+            pass
+
+
 class ApiConn(http.client.HTTPSConnection):
-    """HTTPSConnection que reutiliza la IP ya resuelta y valida el certificado."""
+    """HTTPSConnection que reutiliza la IP ya resuelta, valida el certificado y soporta
+    reanudación de sesión TLS."""
+
+    def __init__(self, host, port=None, timeout=CONNECT_TIMEOUT, pool=None):
+        super().__init__(host, port=port, timeout=timeout)
+        self._pool = pool
 
     def connect(self):
         raw = open_socket(CONNECT_TIMEOUT)
+        ctx = ssl_context()
+        sess = self._pool.get_session() if self._pool is not None else None
         try:
-            self.sock = ssl_context().wrap_socket(raw, server_hostname=self.host)
+            if sess is not None:
+                try:
+                    self.sock = ctx.wrap_socket(raw, server_hostname=self.host, session=sess)
+                except ssl.SSLError:
+                    raw.close()
+                    raw = open_socket(CONNECT_TIMEOUT)
+                    self.sock = ctx.wrap_socket(raw, server_hostname=self.host)
+            else:
+                self.sock = ctx.wrap_socket(raw, server_hostname=self.host)
         except BaseException:
             raw.close()
             raise
         self.sock.settimeout(READ_TIMEOUT)
+        if self._pool is not None and getattr(self.sock, "session", None) is not None:
+            self._pool.set_session(self.sock.session)
 
 
 class ConnPool:
-    """Conexiones HTTPS inactivas listas para usarse (calientes)."""
+    """Conexiones HTTPS inactivas listas para usarse (calientes) con chequeo de salud y sesión TLS."""
 
     def __init__(self):
-        self._idle = []
+        self._idle = []  # lista de (ApiConn, mono_ts)
         self._lock = threading.Lock()
+        self._session = None
 
-    @staticmethod
-    def new():
-        return ApiConn(API_HOST, API_PORT, timeout=CONNECT_TIMEOUT)
+    def get_session(self):
+        with self._lock:
+            return self._session
 
-    def take(self):
+    def set_session(self, sess):
+        if sess is not None:
+            with self._lock:
+                self._session = sess
+
+    def new(self):
+        return ApiConn(API_HOST, API_PORT, timeout=CONNECT_TIMEOUT, pool=self)
+
+    def _pop_live_locked(self, max_age=30.0):
+        now = time.monotonic()
+        while self._idle:
+            c, ts = self._idle.pop()
+            if c.sock is not None and (max_age is None or now - ts <= max_age) and _is_sock_alive(c.sock):
+                return c
+            c.close()
+        return None
+
+    def take(self, max_age=30.0):
         """(conexión, ¿es una caliente reutilizada?)"""
         with self._lock:
-            while self._idle:
-                c = self._idle.pop()
-                if c.sock is not None:
-                    return c, True
+            c = self._pop_live_locked(max_age=max_age)
+            if c is not None:
+                return c, True
         return self.new(), False
+
+    def take_ready(self, max_age=30.0):
+        """Devuelve (conexión, True) solo si hay una caliente viva; si no, (None, False)."""
+        with self._lock:
+            c = self._pop_live_locked(max_age=max_age)
+            if c is not None:
+                return c, True
+        return None, False
 
     def give(self, conn):
         if conn.sock is None:  # el servidor la cerró (Connection: close)
             return
+        if getattr(conn.sock, "session", None) is not None:
+            self.set_session(conn.sock.session)
         with self._lock:
-            self._idle.append(conn)
+            self._idle.append((conn, time.monotonic()))
+
+    def purge_old(self, max_age=15.0):
+        """Cierra conexiones inactivas viejas (ej. de recalibración) antes de calentar."""
+        now = time.monotonic()
+        stale = []
+        with self._lock:
+            keep = []
+            for c, ts in self._idle:
+                if c.sock is not None and now - ts <= max_age:
+                    keep.append((c, ts))
+                else:
+                    stale.append(c)
+            self._idle = keep
+        for c in stale:
+            c.close()
+
+    def prune_and_count(self, max_age=30.0):
+        """Descarta conexiones cerradas/viejas y devuelve cuántas calientes vivas quedan."""
+        now = time.monotonic()
+        with self._lock:
+            items = self._idle
+            self._idle = []
+        alive = []
+        for c, ts in items:
+            if c.sock is not None and (max_age is None or now - ts <= max_age) and _is_sock_alive(c.sock):
+                alive.append((c, ts))
+            else:
+                c.close()
+        with self._lock:
+            self._idle.extend(alive)
+            return len(self._idle)
 
     def warm(self):
         """Abre una conexión TCP+TLS y la deja en reserva. NO envía ninguna petición."""
@@ -293,7 +481,8 @@ class ConnPool:
 
     def close(self):
         with self._lock:
-            conns, self._idle = self._idle, []
+            conns = [c for c, _ in self._idle]
+            self._idle = []
         for c in conns:
             c.close()
 
@@ -430,28 +619,40 @@ class Account:
             self.device_id = hashlib.sha1(token.encode()).hexdigest().upper()
             self.pool = ConnPool()
             self.limiter = {"until": 0.0}  # epoch hasta el que el servidor pidió esperar (429)
+            self.warm_ready = threading.Event()
         else:  # ventana extra del mismo token: comparte identidad, pool y límite
             self.device_id = parent.device_id
             self.pool = parent.pool
             self.limiter = parent.limiter
+            self.warm_ready = parent.warm_ready
         self.done = threading.Event()
         self.shift_ms = 0.0
         self.auto_shift = False   # True si el adelanto sale de RTT/2 (se re-mide antes de disparar)
         self.recal = True         # ¿esta instancia hace la recalibración previa?
         self.strict_429 = False   # True: también pausar tras la hora cero cuando hay 429
         self.warm_n = 0           # conexiones calientes que abre esta instancia
+        self.warm_offset_s = 0.0  # ventana extra cubierta por el calentamiento (modo ventanas)
+        self.uses_shared_warm = False
         self.target = None
         self.result = DEFAULT_RESULT
 
-    def _headers(self):
-        return {
-            "Cookie": (f"new_bbs_serviceToken={self.token};versionCode=500411;"
-                       f"versionName=5.4.11;deviceId={self.device_id};"),
-            "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": "okhttp/4.12.0",
-            "Accept-Encoding": "gzip, deflate",
-            "Connection": "keep-alive",
-        }
+    def build_raw_request(self, method, path, body=None):
+        """Pre-serializa la petición HTTP/1.1 completa en un solo buffer bytes para enviarla
+        en una única llamada sendall (un solo registro TLS y un solo paquete TCP)."""
+        lines = [
+            f"{method} {path} HTTP/1.1",
+            f"Host: {API_HOST}",
+            (f"Cookie: new_bbs_serviceToken={self.token};versionCode=500411;"
+             f"versionName=5.4.11;deviceId={self.device_id};"),
+            "Content-Type: application/json; charset=utf-8",
+            "User-Agent: okhttp/4.12.0",
+            "Accept-Encoding: gzip, deflate",
+            "Connection: keep-alive",
+        ]
+        if body is not None:
+            lines.append(f"Content-Length: {len(body)}")
+        head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+        return head + body if body else head
 
     def warm(self):
         """Abre una conexión TLS reutilizable SIN enviar ninguna petición a la API.
@@ -463,37 +664,54 @@ class Account:
             file_log(f"{self.tag} warm falló: {e!r}")
             return False
 
-    def _roundtrip(self, conn, method, path, body):
-        conn.request(method, path, body=body, headers=self._headers())
-        r = conn.getresponse()
-        raw = r.read()
-        if (r.getheader("Content-Encoding") or "").lower() == "gzip":
+    def _raw_roundtrip(self, conn, method, raw_req):
+        if conn.sock is None:
+            conn.connect()
+        sent = self.clock.now()
+        p0 = time.perf_counter()
+        conn.sock.sendall(raw_req)
+        r = http.client.HTTPResponse(conn.sock, method=method)
+        try:
+            r.begin()
+            raw = r.read()
+            status = r.status
+            enc = (r.getheader("Content-Encoding") or "").lower()
+            ra = r.getheader("Retry-After")
+            will_close = r.will_close
+        finally:
+            r.close()
+        rtt = (time.perf_counter() - p0) * 1000
+        if will_close:
+            conn.close()
+        if enc == "gzip":
             try:
                 raw = gzip.decompress(raw)
             except OSError:
                 pass
-        return r.status, raw, r.getheader("Retry-After")
+        return status, raw, ra, sent, rtt
 
-    def call(self, method, path, body=None):
-        """Devuelve (json_dict|None, epoch_envío, rtt_ms|None, nota_o_error|None, http_status|None).
-        Si hay JSON y el HTTP es >= 400, devuelve el JSON y una nota 'HTTP nnn ...'."""
+    def call_raw(self, method, path, body=None, raw_req=None, pre_conn=None, pre_reused=False):
+        """Envío de mínima latencia con bytes pre-serializados y conexión pre-asignada opcional.
+        Devuelve (json_dict|None, epoch_envío, rtt_ms|None, nota_o_error|None, http_status|None)."""
+        if raw_req is None:
+            raw_req = self.build_raw_request(method, path, body)
         sent = self.clock.now()
-        p0 = time.perf_counter()
         status = None
-        conn = None
+        conn = pre_conn
+        reused = pre_reused
         try:
-            conn, reused = self.pool.take()
+            if conn is None:
+                conn, reused = self.pool.take()
             try:
-                status, raw, ra = self._roundtrip(conn, method, path, body)
-            except (ConnectionError, http.client.BadStatusLine, ssl.SSLEOFError):
+                status, raw, ra, sent, rtt = self._raw_roundtrip(conn, method, raw_req)
+            except (ConnectionError, http.client.HTTPException, ssl.SSLError, TimeoutError, OSError):
                 conn.close()
                 if not reused:
                     raise
-                # la conexión caliente se cayó mientras esperaba: una sola reconexión
+                # la conexión caliente se cayó mientras esperaba: una sola reconexión (con TLS session)
                 file_log(f"{self.tag} conexión caliente caída; se reintenta con una nueva")
                 conn = self.pool.new()
-                status, raw, ra = self._roundtrip(conn, method, path, body)
-            rtt = (time.perf_counter() - p0) * 1000
+                status, raw, ra, sent, rtt = self._raw_roundtrip(conn, method, raw_req)
             self.pool.give(conn)
             conn = None
             note = f"HTTP {status}" + (f" Retry-After={ra}" if ra else "")
@@ -517,6 +735,11 @@ class Account:
                 conn.close()
             return None, sent, None, f"{type(e).__name__}: {e}", status
 
+    def call(self, method, path, body=None):
+        """Devuelve (json_dict|None, epoch_envío, rtt_ms|None, nota_o_error|None, http_status|None).
+        Si hay JSON y el HTTP es >= 400, devuelve el JSON y una nota 'HTTP nnn ...'."""
+        return self.call_raw(method, path, body=body)
+
     def check_status(self):
         data, _, _, err, _ = self.call("GET", STATE_PATH)
         if data is None:
@@ -533,12 +756,16 @@ class Account:
             return "approved", dl
         return "unknown", dl
 
-    def measure_rtt(self, n=5):
+    def measure_rtt(self, n=5, use_cache=False):
         """RTT aproximado = tiempo de conexión TCP al servidor. NO consulta la API."""
         try:
-            resolve_api()  # DNS una sola vez: no contamina las muestras
+            resolve_api(benchmark=True)  # DNS + ordena por IP más rápida sin contaminar muestras
         except OSError:
             return None
+        if use_cache:
+            with _RTT_LOCK:
+                if _RTT_CACHE["rtt"] is not None and time.monotonic() - _RTT_CACHE["ts"] < 10.0:
+                    return _RTT_CACHE["rtt"]
         samples = []
         for _ in range(n):
             t0 = time.perf_counter()
@@ -548,8 +775,13 @@ class Account:
                 s.close()
             except OSError:
                 pass
-            time.sleep(0.2)
-        return statistics.median(samples) if samples else None
+            time.sleep(0.15)
+        med = statistics.median(samples) if samples else None
+        if med is not None:
+            with _RTT_LOCK:
+                _RTT_CACHE["ts"] = time.monotonic()
+                _RTT_CACHE["rtt"] = med
+        return med
 
     def finish(self, text):
         self.result = text
@@ -564,17 +796,20 @@ class Account:
             res = d.get("apply_result")
             dl = d.get("deadline_format", "no indicado")
             if res == 1:
+                # Fijar resultado ANTES de activar done para evitar carreras con el resumen
+                self.result = f"APROBADA (hasta {dl})"
                 self.done.set()  # detener YA los demás intentos; el estado se confirma después
                 status, extra = self.check_status()
+                final_dl = extra if status == "approved" and extra else dl
                 out(G + f"{self.tag} SOLICITUD APROBADA " + Fore.RESET +
-                    f"(estado: {status}, hasta {extra})")
-                self.finish(f"APROBADA (hasta {extra})")
+                    f"(estado: {status}, hasta {final_dl})")
+                self.finish(f"APROBADA (hasta {final_dl})")
             elif res == 3:
                 tgt = self.target
-                if sent is not None and tgt is not None and sent < tgt - 0.05:
-                    # Envío anterior a la hora cero: "cupo agotado" aún no es definitivo;
-                    # las demás ventanas/intentos siguen (podrían llegar ya en la hora válida).
-                    out(Y + f"{self.tag} 'Cupo agotado' recibido ANTES de la hora cero; "
+                if sent is not None and tgt is not None and sent < tgt + 0.20:
+                    # Envío previo o en el borde de la hora cero: "cupo agotado" puede ser del día
+                    # anterior por latencia/reloj; los demás intentos siguen corriendo.
+                    out(Y + f"{self.tag} 'Cupo agotado' recibido cerca/antes de la hora cero; "
                         "no es definitivo, se siguen enviando intentos.")
                     return
                 out(R + f"{self.tag} Cupo agotado/límite alcanzado. Reintenta el {dl} (mes/día).")
@@ -588,9 +823,11 @@ class Account:
             out(Y + f"{self.tag} Rechazada (error en la petición), reintentando... | {data}")
         elif code == 100003:
             status, extra = self.check_status()
-            out(Y + f"{self.tag} Posible aprobación (100003). Estado: {status} {extra or ''}")
+            info = extra if status == "approved" else ""
+            out(Y + f"{self.tag} Posible aprobación (100003). Estado: {status}" +
+                (f" hasta {info}" if info else ""))
             if status == "approved":
-                self.finish(f"APROBADA (hasta {extra})")
+                self.finish(f"APROBADA (hasta {extra or 'confirmado'})")
         elif code == 100004:
             out(R + f"{self.tag} La cookie expiró; actualiza token.txt.")
             self.finish("Cookie expirada")
@@ -642,7 +879,7 @@ def precheck(acc, args):
 
 def calibrate(acc, manual_shift, args):
     """Mide el RTT y fija el adelanto. No pregunta nada: varias cuentas pueden ir en paralelo."""
-    rtt = acc.measure_rtt()
+    rtt = acc.measure_rtt(use_cache=True)
     acc.auto_shift = manual_shift is None
     if manual_shift is not None:
         acc.shift_ms, src = manual_shift, "manual (timeshift.txt)"
@@ -652,20 +889,7 @@ def calibrate(acc, manual_shift, args):
     out(G + f"{acc.tag} RTT {rtt_txt} | desfase {acc.shift_ms:.0f} ms [{src}]")
 
 
-def shoot(acc, k, planned, dry=False):
-    wait_left = acc.limiter["until"] - acc.clock.now()
-    # Tras un HTTP 429 se pausan los intentos ANTERIORES a la hora cero (no valen para nada).
-    # Los posteriores siempre salen, salvo --strict-429: perder la carrera por esperar es peor.
-    pre_zero = acc.target is not None and planned < acc.target - 0.05
-    if wait_left > 0 and not dry and (pre_zero or acc.strict_429):
-        out(Y + f"{acc.tag} intento {k + 1} omitido: HTTP 429, el servidor pidió esperar "
-                f"{wait_left:.1f} s más")
-        file_log(f"{acc.tag} intento {k + 1} omitido por 429 (faltan {wait_left:.1f} s)")
-        return
-    if dry:  # simulacro: consulta el estado (inofensivo) en vez de enviar la solicitud
-        data, sent, rtt, err, status = acc.call("GET", STATE_PATH)
-    else:
-        data, sent, rtt, err, status = acc.call("POST", APPLY_PATH, APPLY_BODY)
+def _process_shot_result(acc, k, planned, data, sent, rtt, err, status, dry):
     late = (sent - planned) * 1000
     if late > 100:
         out(Y + f"{acc.tag} intento {k + 1} salió {late:.0f} ms tarde (equipo ocupado)")
@@ -689,23 +913,63 @@ def shoot(acc, k, planned, dry=False):
             file_log(f"{acc.tag} intento {k + 1} error procesando respuesta: {e!r}")
 
 
-def _warm_many(acc, n):
+def _shooter_worker(acc, k, planned, method, path, body, req_bytes, pre_conn, pre_reused, dry):
+    """Hilo pre-lanzado: espera su instante exacto y envía la petición pre-serializada."""
+    try:
+        sleep_until(acc.clock, planned, stop=acc.done)
+        if acc.done.is_set():
+            if pre_conn is not None:
+                acc.pool.give(pre_conn)
+            return
+        wait_left = acc.limiter["until"] - acc.clock.now()
+        # Tras un HTTP 429 se pausan los intentos ANTERIORES a la hora cero (no valen para nada).
+        # Los posteriores siempre salen, salvo --strict-429: perder la carrera por esperar es peor.
+        pre_zero = acc.target is not None and planned < acc.target - 0.05
+        if wait_left > 0 and not dry and (pre_zero or acc.strict_429):
+            if pre_conn is not None:
+                acc.pool.give(pre_conn)
+            out(Y + f"{acc.tag} intento {k + 1} omitido: HTTP 429, el servidor pidió esperar "
+                    f"{wait_left:.1f} s más")
+            file_log(f"{acc.tag} intento {k + 1} omitido por 429 (faltan {wait_left:.1f} s)")
+            return
+        data, sent, rtt, err, status = acc.call_raw(
+            method, path, body=body, raw_req=req_bytes,
+            pre_conn=pre_conn, pre_reused=pre_reused,
+        )
+        _process_shot_result(acc, k, planned, data, sent, rtt, err, status, dry)
+    except Exception as e:
+        if pre_conn is not None:
+            pre_conn.close()
+        out(R + f"{acc.tag} intento {k + 1}: error interno: {e!r}")
+        file_log(f"{acc.tag} intento {k + 1} error interno: {e!r}")
+
+
+def _warm_many(acc, n, quiet=False):
     """Abre n conexiones calientes en paralelo y avisa cuántas quedaron listas."""
-    with ThreadPoolExecutor(max_workers=n) as ex:
-        ok = sum(1 for r in ex.map(lambda _: acc.warm(), range(n)) if r)
-    out((G if ok == n else Y) + f"{acc.tag} conexiones calientes listas: {ok}/{n}")
-    file_log(f"{acc.tag} conexiones calientes {ok}/{n}")
+    try:
+        with ThreadPoolExecutor(max_workers=n) as ex:
+            ok = sum(1 for r in ex.map(lambda _: acc.warm(), range(n)) if r)
+        if not quiet:
+            out((G if ok == n else Y) + f"{acc.tag} conexiones calientes listas: {ok}/{n}")
+        file_log(f"{acc.tag} conexiones calientes {ok}/{n}")
+        return ok
+    finally:
+        acc.warm_ready.set()
 
 
 def recalibrate(acc, args):
-    """Poco antes del disparo: re-sincroniza el reloj, re-mide la latencia y confirma que la
-    cookie sigue viva. Devuelve False si ya no tiene sentido disparar."""
+    """Poco antes del disparo: refresca DNS/IP rápida, re-sincroniza el reloj, re-mide la latencia
+    y confirma que la cookie sigue viva. Devuelve False si ya no tiene sentido disparar."""
+    try:
+        resolve_api(force=True, benchmark=True)
+    except OSError:
+        pass
     corr = acc.clock.resync()
     if corr is not None:
         out(G + f"{acc.tag} reloj re-sincronizado (corrección {corr:+.1f} ms)")
         file_log(f"{acc.tag} resync NTP: corrección {corr:+.1f} ms")
     if acc.auto_shift:
-        rtt = acc.measure_rtt(5)
+        rtt = acc.measure_rtt(5, use_cache=True)
         if rtt:
             new = rtt / 2 + args.margin_ms
             out(G + f"{acc.tag} RTT {rtt:.0f} ms | desfase {acc.shift_ms:.0f} -> {new:.0f} ms")
@@ -747,29 +1011,80 @@ def _run_account(acc, target, args):
         if acc.done.is_set() or not recalibrate(acc, args):
             return
 
+    # Ajuste final de ping justo antes de calentar conexiones (si está en modo automático)
+    pre_warm_ping_lead = max(args.warmup + 3.0, 10.0)
+    if acc.auto_shift and target - clock.now() > pre_warm_ping_lead + 1.5:
+        sleep_until(clock, target - pre_warm_ping_lead, stop=acc.done)
+        if acc.done.is_set():
+            return
+        with _RTT_LOCK:
+            rtt_age = time.monotonic() - _RTT_CACHE["ts"] if _RTT_CACHE["rtt"] is not None else 999.0
+        if rtt_age >= 15.0:
+            rtt = acc.measure_rtt(5, use_cache=True)
+            if rtt:
+                new = rtt / 2 + args.margin_ms
+                if abs(new - acc.shift_ms) >= 1.0:
+                    out(G + f"{acc.tag} ping final RTT {rtt:.0f} ms | desfase {acc.shift_ms:.0f} -> {new:.0f} ms")
+                    file_log(f"{acc.tag} ping final: rtt {rtt:.0f} ms, desfase {acc.shift_ms:.0f} -> {new:.0f} ms")
+                acc.shift_ms = new
+
     # Piso: si el adelanto es mayor que el tiempo restante, se dispara ya (nunca en el pasado)
     fire_at = max(target - acc.shift_ms / 1000.0, clock.now())
 
-    # Abrir conexiones calientes EN HILOS APARTE: nada de esto puede retrasar el disparo
+    # Abrir conexiones calientes EN HILOS APARTE antes del disparo
     if acc.warm_n > 0:
         sleep_until(clock, fire_at - max(0.0, args.warmup), stop=acc.done)
-        if fire_at - clock.now() > 0.7:
+        acc.pool.purge_old(max_age=15.0)
+        warm_limit = fire_at + acc.warm_offset_s
+        if not acc.done.is_set() and warm_limit - clock.now() > 0.35:
             threading.Thread(target=_warm_many, args=(acc, acc.warm_n), daemon=True).start()
-    sleep_until(clock, fire_at, stop=acc.done)
+        else:
+            acc.warm_ready.set()
+
+    # Esperar hasta ~0.8 s antes de fire_at para pre-asignar hilos y verificar salud de sockets
+    stage_at = fire_at - 0.8
+    if stage_at > clock.now():
+        sleep_until(clock, stage_at, stop=acc.done)
+    if acc.done.is_set():
+        return
+
+    # Esperar brevemente a que el calentamiento termine (sin pasarse de fire_at - 0.35 s)
+    if acc.warm_n > 0 or acc.uses_shared_warm:
+        wait_warm = max(0.0, fire_at - 0.35 - clock.now())
+        if wait_warm > 0:
+            acc.warm_ready.wait(timeout=wait_warm)
+        if acc.warm_n > 0 and fire_at - clock.now() > 0.65:
+            live = acc.pool.prune_and_count(max_age=30.0)
+            missing = acc.warm_n - live
+            if missing > 0:
+                _warm_many(acc, missing, quiet=True)
+
+    method = "GET" if args.prueba else "POST"
+    path = STATE_PATH if args.prueba else APPLY_PATH
+    body = None if args.prueba else APPLY_BODY
+    req_bytes = acc.build_raw_request(method, path, body)
 
     threads = []
-    for k in range(args.attempts):
-        if acc.done.is_set():
-            break
-        planned = fire_at + k * args.interval / 1000.0
-        sleep_until(clock, planned, stop=acc.done)
-        if acc.done.is_set():  # otro intento/ventana ya logró resultado mientras esperábamos
-            break
-        t = threading.Thread(target=shoot, args=(acc, k, planned, args.prueba), daemon=True)
-        t.start()
-        threads.append(t)
-    for t in threads:
-        t.join(timeout=15)
+    with _HighPerfBurst():
+        now_epoch = clock.now()
+        for k in range(args.attempts):
+            if acc.done.is_set():
+                break
+            planned = fire_at + k * args.interval / 1000.0
+            # Pre-asignar una conexión caliente viva solo para disparos cercanos (evita caducar en espera)
+            if planned - now_epoch <= 20.0:
+                pre_conn, pre_reused = acc.pool.take_ready(max_age=30.0)
+            else:
+                pre_conn, pre_reused = None, False
+            t = threading.Thread(
+                target=_shooter_worker,
+                args=(acc, k, planned, method, path, body, req_bytes, pre_conn, pre_reused, args.prueba),
+                daemon=True,
+            )
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join(timeout=25)
 
     # Un POST con timeout pudo aplicarse igual: si no hubo resultado claro, se verifica UNA vez
     if not args.prueba and getattr(acc, "verifier", True) and not acc.done.is_set():
@@ -867,7 +1182,8 @@ def save_files(tokens, shifts):
     shifts[:] = (shifts + [""] * len(tokens))[:len(tokens)]
     try:
         _write_atomic(TOKEN_FILE, "\n".join(tokens) + ("\n" if tokens else ""))
-        _write_atomic(SHIFT_FILE, "\n".join(shifts) + ("\n" if shifts else ""))
+        if any(shifts) or os.path.exists(SHIFT_FILE):
+            _write_atomic(SHIFT_FILE, "\n".join(shifts) + ("\n" if shifts else ""))
     except OSError as e:
         out(R + f"No se pudo guardar los archivos: {e}")
 
@@ -965,11 +1281,11 @@ def run_diagnostic(tokens):
                              if r else R + "sin respuesta"))
     out(Y + f"\nServidor {API_HOST}:")
     try:
-        addrs = resolve_api(force=True)
+        addrs = resolve_api(force=True, benchmark=True)
     except OSError as e:
         out(R + f"  El DNS falló: {e}")
         return
-    out("  IP: " + ", ".join(a[1][0] for a in addrs))
+    out("  IP (ordenadas por latencia): " + ", ".join(a[1][0] for a in addrs))
     tcp = []
     for _ in range(10):
         t0 = time.perf_counter()
@@ -992,27 +1308,36 @@ def run_diagnostic(tokens):
         out(R + "  No se pudo conectar por TCP.")
         return
     tls = []
-    for _ in range(3):
-        c = ConnPool.new()
-        t0 = time.perf_counter()
-        try:
-            c.connect()
-            tls.append((time.perf_counter() - t0) * 1000)
-        except Exception as e:
-            out(R + f"  TLS falló: {type(e).__name__}: {e}")
-            break
-        finally:
-            c.close()
-        time.sleep(0.15)
+    diag_pool = ConnPool()
+    try:
+        for _ in range(3):
+            c = diag_pool.new()
+            t0 = time.perf_counter()
+            try:
+                c.connect()
+                tls.append((time.perf_counter() - t0) * 1000)
+            except Exception as e:
+                out(R + f"  TLS falló: {type(e).__name__}: {e}")
+                break
+            finally:
+                c.close()
+            time.sleep(0.15)
+    finally:
+        diag_pool.close()
     if tls:
         out(f"  Conexión TCP+TLS: mediana {statistics.median(tls):.0f} ms "
             "(por eso se abren conexiones calientes antes del disparo)")
     if tokens:
         out(Y + "\nTokens:")
-        for i, tok in enumerate(tokens, 1):
+
+        def _diag_tok(tok):
             t0 = time.perf_counter()
-            status, extra = _check_token(tok)
-            ms = (time.perf_counter() - t0) * 1000
+            res = _check_token(tok)
+            return res, (time.perf_counter() - t0) * 1000
+
+        with ThreadPoolExecutor(max_workers=min(8, len(tokens))) as ex:
+            checked = list(ex.map(_diag_tok, tokens))
+        for i, (tok, ((status, extra), ms)) in enumerate(zip(tokens, checked), 1):
             txt = {"ready": "vigente, lista", "blocked": f"vigente, bloqueada hasta {extra}",
                    "new_account": "vigente, cuenta nueva (<30 días)", "approved": f"ya aprobada hasta {extra}",
                    "cookie": "VENCIDO", "error": "sin respuesta", "unknown": "estado raro"}.get(status, status)
@@ -1254,14 +1579,14 @@ def parse_args():
                    help="ignorar timeshift.txt y usar el desfase medido (RTT/2)")
     p.add_argument("--margin-ms", type=float, default=0.0,
                    help="ms extra sumados al desfase automático")
-    p.add_argument("--attempts", type=int, default=8, help="máx. intentos por cuenta")
-    p.add_argument("--interval-ms", dest="interval", type=float, default=200.0,
+    p.add_argument("--attempts", type=int, default=None, help="máx. intentos por cuenta")
+    p.add_argument("--interval-ms", dest="interval", type=float, default=None,
                    help="separación entre intentos (ms)")
     p.add_argument("--warmup", type=float, default=6.0,
                    help="segundos antes del disparo para abrir conexiones calientes")
     p.add_argument("--warm-conns", type=int, default=None,
                    help="conexiones calientes que se abren antes del disparo "
-                        "(por defecto: una por intento, máx. 6)")
+                        "(por defecto: una por intento, máx. 10)")
     p.add_argument("--diagnostico", action="store_true",
                    help="comprobar NTP, DNS, latencia, TLS y tokens sin enviar nada, y salir")
     p.add_argument("--recal-s", type=float, default=90.0,
@@ -1279,14 +1604,14 @@ def parse_args():
     p.add_argument("--allow-local-clock", action="store_true",
                    help="continuar con el reloj local si falla NTP")
     a = p.parse_args()
-    if not 1 <= a.attempts <= 50:
+    if a.attempts is not None and not 1 <= a.attempts <= 50:
         p.error("--attempts debe estar entre 1 y 50")
-    if not 10 <= a.interval <= 5000:
+    if a.interval is not None and not 10 <= a.interval <= 5000:
         p.error("--interval-ms debe estar entre 10 y 5000")
     if not 0 <= a.warmup <= 60:
         p.error("--warmup debe estar entre 0 y 60 segundos")
-    if a.warm_conns is not None and not 0 <= a.warm_conns <= 8:
-        p.error("--warm-conns debe estar entre 0 y 8")
+    if a.warm_conns is not None and not 0 <= a.warm_conns <= 20:
+        p.error("--warm-conns debe estar entre 0 y 20")
     if not 0 <= a.recal_s <= 600:
         p.error("--recal-s debe estar entre 0 y 600 segundos")
     if not -1000 <= a.margin_ms <= 5000:
@@ -1299,6 +1624,18 @@ def parse_args():
         if not 1 <= len(a.ventanas) <= 8 or any(not 0 <= v <= 10000 for v in a.ventanas):
             p.error("--ventanas: entre 1 y 8 valores, cada uno de 0 a 10000 ms")
     return a
+
+
+def _result_priority(res):
+    if res.startswith("APROBADA"):
+        return 0
+    if res.startswith(("Bloqueada", "Cookie expirada", "Ya aprobada")):
+        return 1
+    if res.startswith("Cupo agotado"):
+        return 2
+    if res != DEFAULT_RESULT:
+        return 3
+    return 4
 
 
 def main():
@@ -1317,7 +1654,6 @@ def main():
     if args.diagnostico:
         run_diagnostic(tokens)
         return
-    validate_tokens(tokens, shifts)
 
     if args.tokens:  # modo sin menú: --tokens all | 1,2 | 2-4
         if not tokens:
@@ -1326,112 +1662,136 @@ def main():
                     else parse_selection(args.tokens, len(tokens)))
         if not selected:
             die(R + "Selección de --tokens inválida.")
+        orig_items = [(n, tokens[n - 1], shifts[n - 1] if n - 1 < len(shifts) else "")
+                      for n in selected]
+        validate_tokens(tokens, shifts)
+        valid_set = set(tokens)
+        chosen_items = [(n, tok, sh) for n, tok, sh in orig_items if tok in valid_set]
     else:
+        validate_tokens(tokens, shifts)
         selected = interactive_menu(tokens, shifts)
         if MENU_STATE["prueba"]:
             args.prueba = True
         if MENU_STATE["multi"]:
             args.ventanas = MENU_STATE["multi"]
+        chosen_items = [(n, tokens[n - 1], shifts[n - 1] if n - 1 < len(shifts) else "")
+                        for n in selected]
+
+    if args.ventanas:
+        if args.attempts is None:
+            args.attempts = 5
+        if args.interval is None:
+            args.interval = 250.0
+    else:
+        if args.attempts is None:
+            args.attempts = 8
+        if args.interval is None:
+            args.interval = 200.0
 
     clock = TrueClock(args.allow_local_clock)
 
     # 1) Estado de cada cuenta (una tras otra: puede hacer preguntas)
     ready = []  # (n, cuenta, adelanto manual)
-    for n in selected:
-        if not tokens[n - 1]:
-            out(R + f"[#{n}] Línea vacía en token.txt.")
-            continue
-        manual = None
-        if not args.auto and n - 1 < len(shifts) and shifts[n - 1]:
-            manual = parse_shift(shifts[n - 1])
-            if manual is None:
-                out(Y + f"[#{n}] Valor inválido en timeshift.txt (debe ser 0-10000 ms); "
-                        "se usará el automático.")
-        acc = Account(n, tokens[n - 1], clock)
-        acc.strict_429 = args.strict_429
-        if precheck(acc, args):
-            ready.append((n, acc, manual))
-
-    # 2) Calibración (RTT) de todas las cuentas a la vez
-    if ready:
-        with ThreadPoolExecutor(max_workers=len(ready)) as ex:
-            list(ex.map(lambda r: calibrate(r[1], r[2], args), ready))
-
-    # 3) Instancias que dispararán (una por cuenta, o una por ventana)
-    if args.ventanas:  # en modo ventanas cada ventana envía menos intentos y más espaciados
-        args.attempts = min(args.attempts, 5)
-        args.interval = max(args.interval, 250.0)
-    warm_each = args.warm_conns if args.warm_conns is not None else min(args.attempts, 6)
-    accounts = []
-    for n, acc, _ in ready:
-        if args.ventanas:
-            plan = sorted(args.ventanas, reverse=True)  # primero la que sale más temprano
-            for i, ms in enumerate(plan):
-                w = Account(n, acc.token, clock, parent=acc)  # mismo deviceId y mismo pool
-                w.shift_ms = float(ms)
-                w.tag = f"[#{n}·{int(ms)}ms]"
-                w.done = acc.done                    # si una ventana logra resultado, todas paran
-                w.verifier = (i == len(plan) - 1)    # solo la última verifica el estado final
-                w.recal = (i == 0)                   # solo la primera recalibra
-                w.strict_429 = args.strict_429
-                w.warm_n = min(12, warm_each * len(plan)) if i == 0 else 0
-                accounts.append(w)
-            out(G + f"[#{n}] Modo {len(plan)} ventanas: adelantos " +
-                ", ".join(str(int(v)) for v in plan) + " ms")
-        else:
-            acc.warm_n = warm_each
-            accounts.append(acc)
-
-    if not accounts:
-        out(R + "Ninguna cuenta lista para enviar.")
-        return
-
-    if args.ventanas:
-        out(Y + f"Modo ventanas: máximo {args.attempts} intentos cada {args.interval:.0f} ms por ventana.")
-    if args.prueba:
-        target = clock.now() + 20
-        out(Y + "\n*** SIMULACRO: no se enviará ninguna solicitud real ***")
-    else:
-        target = next_beijing_midnight(clock)
-    if target <= clock.now():
-        out(Y + "\nLa medianoche de Pekín acaba de pasar: se dispara DE INMEDIATO.")
-    out(G + "\n[Objetivo]: " + Fore.RESET + f"{fmt(target)} (UTC+8) = "
-        f"{datetime.fromtimestamp(target).astimezone().strftime('%Y-%m-%d %H:%M:%S')} hora local")
-    if not args.prueba and target - clock.now() > 1800:
-        out(Y + f"Aviso: faltan {(target - clock.now()) / 3600:.1f} h para el disparo. El token suele "
-                "caducar en ~30 min: consíguelo poco antes (y reinicia el script con el token nuevo).")
-    out("No cierres esta ventana (Ctrl+C para cancelar)...\n")
-    file_log(f"=== sesión {BUILD} | objetivo {fmt(target)} UTC+8 | "
-             f"cuentas {[a.tag for a in accounts]} | offset NTP {clock.offset * 1000:+.1f} ms | "
-             f"intentos {args.attempts} cada {args.interval:.0f} ms | recal {args.recal_s:.0f} s")
-
-    threads = [threading.Thread(target=run_account, args=(a, target, args), daemon=True)
-               for a in accounts]
     try:
-        for t in threads:
-            t.start()
-        for t in threads:
-            while t.is_alive():
-                t.join(timeout=0.5)
-    except KeyboardInterrupt:
-        for a in accounts:
-            a.done.set()
-        out(R + "\nCancelado por el usuario.")
+        for n, tok, sh in chosen_items:
+            if not tok:
+                out(R + f"[#{n}] Línea vacía en token.txt.")
+                continue
+            manual = None
+            if not args.auto and sh:
+                manual = parse_shift(sh)
+                if manual is None:
+                    out(Y + f"[#{n}] Valor inválido en timeshift.txt (debe ser 0-10000 ms); "
+                            "se usará el automático.")
+            acc = Account(n, tok, clock)
+            acc.strict_429 = args.strict_429
+            if precheck(acc, args):
+                ready.append((n, acc, manual))
+            else:
+                acc.pool.close()
 
-    out("\n" + Style.BRIGHT + "Resumen:")
-    seen = set()
-    for a in accounts:
-        if a.line in seen:
-            continue
-        seen.add(a.line)
-        res = next((w.result for w in accounts if w.line == a.line and w.result != DEFAULT_RESULT),
-                   DEFAULT_RESULT)
-        line = ("simulacro terminado, no se envió ninguna solicitud real"
-                if args.prueba else res)
-        out(f"  [#{a.line}] {line}")
-        file_log(f"RESUMEN [#{a.line}] {line}")
-    if not args.prueba:
-        beep()
+        # 2) Calibración (RTT) de todas las cuentas a la vez
+        if ready:
+            with ThreadPoolExecutor(max_workers=len(ready)) as ex:
+                list(ex.map(lambda r: calibrate(r[1], r[2], args), ready))
+
+        # 3) Instancias que dispararán (una por cuenta, o una por ventana)
+        warm_each = args.warm_conns if args.warm_conns is not None else min(args.attempts, 10)
+        accounts = []
+        for n, acc, _ in ready:
+            if args.ventanas:
+                plan = sorted(args.ventanas, reverse=True)  # primero la que sale más temprano
+                for i, ms in enumerate(plan):
+                    w = Account(n, acc.token, clock, parent=acc)  # mismo deviceId y mismo pool
+                    w.shift_ms = float(ms)
+                    w.tag = f"[#{n}·{int(ms)}ms]"
+                    w.done = acc.done                    # si una ventana logra resultado, todas paran
+                    w.verifier = (i == len(plan) - 1)    # solo la última verifica el estado final
+                    w.recal = (i == 0)                   # solo la primera recalibra
+                    w.strict_429 = args.strict_429
+                    w.warm_n = min(20, warm_each * len(plan)) if i == 0 else 0
+                    w.warm_offset_s = (plan[0] - plan[-1]) / 1000.0 if i == 0 else 0.0
+                    w.uses_shared_warm = (i > 0)
+                    accounts.append(w)
+                out(G + f"[#{n}] Modo {len(plan)} ventanas: adelantos " +
+                    ", ".join(str(int(v)) for v in plan) + " ms")
+            else:
+                acc.warm_n = warm_each
+                accounts.append(acc)
+
+        if not accounts:
+            out(R + "Ninguna cuenta lista para enviar.")
+            return
+
+        if args.ventanas:
+            out(Y + f"Modo ventanas: máximo {args.attempts} intentos cada {args.interval:.0f} ms por ventana.")
+        if args.prueba:
+            target = clock.now() + 20
+            out(Y + "\n*** SIMULACRO: no se enviará ninguna solicitud real ***")
+        else:
+            target = next_beijing_midnight(clock)
+        if target <= clock.now():
+            out(Y + "\nLa medianoche de Pekín acaba de pasar: se dispara DE INMEDIATO.")
+        out(G + "\n[Objetivo]: " + Fore.RESET + f"{fmt(target)} (UTC+8) = "
+            f"{datetime.fromtimestamp(target).astimezone().strftime('%Y-%m-%d %H:%M:%S')} hora local")
+        if not args.prueba and target - clock.now() > 1800:
+            out(Y + f"Aviso: faltan {(target - clock.now()) / 3600:.1f} h para el disparo. El token suele "
+                    "caducar en ~30 min: consíguelo poco antes (y reinicia el script con el token nuevo).")
+        out("No cierres esta ventana (Ctrl+C para cancelar)...\n")
+        file_log(f"=== sesión {BUILD} | objetivo {fmt(target)} UTC+8 | "
+                 f"cuentas {[a.tag for a in accounts]} | offset NTP {clock.offset * 1000:+.1f} ms | "
+                 f"intentos {args.attempts} cada {args.interval:.0f} ms | recal {args.recal_s:.0f} s")
+
+        threads = [threading.Thread(target=run_account, args=(a, target, args), daemon=True)
+                   for a in accounts]
+        try:
+            for t in threads:
+                t.start()
+            for t in threads:
+                while t.is_alive():
+                    t.join(timeout=0.5)
+        except KeyboardInterrupt:
+            for a in accounts:
+                a.done.set()
+            out(R + "\nCancelado por el usuario.")
+
+        out("\n" + Style.BRIGHT + "Resumen:")
+        seen = set()
+        for a in accounts:
+            if a.line in seen:
+                continue
+            seen.add(a.line)
+            candidates = [w.result for w in accounts if w.line == a.line]
+            res = min(candidates, key=_result_priority) if candidates else DEFAULT_RESULT
+            line = ("simulacro terminado, no se envió ninguna solicitud real"
+                    if args.prueba else res)
+            out(f"  [#{a.line}] {line}")
+            file_log(f"RESUMEN [#{a.line}] {line}")
+        if not args.prueba:
+            beep()
+    finally:
+        for _, acc, _ in ready:
+            acc.pool.close()
 
 
 if __name__ == "__main__":
